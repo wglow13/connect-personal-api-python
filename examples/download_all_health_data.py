@@ -57,7 +57,7 @@ from garmin_personal_api import (
 )
 
 DEFAULT_START_DATE = date(2026, 7, 23)
-DEFAULT_END_DATE = date(2026, 11, 10)
+DEFAULT_END_DATE = date.today() - timedelta(days=1)  # always yesterday
 
 # Pacing: a short gap between every request, and a longer pause after each batch.
 SECONDS_BETWEEN_REQUESTS = 1
