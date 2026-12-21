@@ -16,9 +16,13 @@ Saved files and resuming
 ------------------------
 Every response is saved untouched in raw/ as a JSON file. On the next run, any
 saved file is read from disk instead of being requested again, so stopping and
-rerunning costs no extra requests. The last couple of days are always requested
-again, because a watch that synced late can add to them. Use --refresh to
-request everything again.
+rerunning costs no extra requests.
+
+Today's data is downloaded too, even though the day isn't over. A saved file only
+counts as final if it was downloaded at least SETTLE_DAYS full day(s) after its day
+ended (a watch that syncs late can still add to a day). Any file saved earlier than
+that, such as today's partial data, is downloaded again and overwritten on the next
+run, however long you wait between runs. Use --refresh to request everything again.
 
 Output files (in ~/garmin-data/full-export unless you pass --out-dir)
 ---------------------------------------------------------------------
@@ -57,15 +61,15 @@ from garmin_personal_api import (
 )
 
 DEFAULT_START_DATE = date(2026, 7, 23)
-DEFAULT_END_DATE = date.today() - timedelta(days=1)  # always yesterday
+DEFAULT_END_DATE = date.today()  # today; its partial data is replaced on later runs
 
 # Pacing: a short gap between every request, and a longer pause after each batch.
 SECONDS_BETWEEN_REQUESTS = 1
 REQUESTS_PER_BATCH = 5
 PAUSE_SECONDS = 15
 
-# Data within this many days of today is always requested again (a late sync can add to it).
-REFETCH_RECENT_DAYS = 2
+# A saved day counts as final only if it was downloaded this many full days after it ended.
+SETTLE_DAYS = 1
 
 # Range data types are requested in windows of this many days, so no single
 # request asks for too much at once.
@@ -148,8 +152,13 @@ def fetch(pacer: Pacer, func: Callable[..., Any], *args: Any, **kwargs: Any) -> 
     return None  # not reached
 
 
-def is_recent(day: date) -> bool:
-    return day >= date.today() - timedelta(days=REFETCH_RECENT_DAYS)
+def is_final(raw_file: Path, last_day: date) -> bool:
+    """True if the saved file was downloaded after `last_day` ended plus SETTLE_DAYS.
+
+    Uses the file's modification time, which is when it was downloaded.
+    """
+    settled = datetime.combine(last_day + timedelta(days=1 + SETTLE_DAYS), datetime.min.time())
+    return datetime.fromtimestamp(raw_file.stat().st_mtime) >= settled
 
 
 def get_saved_or_fetch(
@@ -157,7 +166,7 @@ def get_saved_or_fetch(
     problems: list[str],
     label: str,
     raw_file: Path,
-    recent: bool,
+    last_day: date,
     refresh: bool,
     func: Callable[..., Any],
     *args: Any,
@@ -165,11 +174,12 @@ def get_saved_or_fetch(
 ) -> tuple[Any, str]:
     """Return (data, status) for one request, using the saved JSON file when possible.
 
+    `last_day` is the latest date the file covers; it decides whether the saved copy is final.
     status is "saved" (read from disk), "ok", "none" (Garmin had no data) or "ERROR ...".
     A failure is recorded in `problems` and skipped; nothing is saved for it, so the
     next run tries it again.
     """
-    if raw_file.exists() and not refresh and not recent:
+    if raw_file.exists() and not refresh and is_final(raw_file, last_day):
         return json.loads(raw_file.read_text(encoding="utf-8")), "saved"
 
     try:
@@ -348,7 +358,7 @@ def download_activities(client, pacer, problems, tables, raw_dir, refresh, start
         label = f"activities from #{offset}"
         raw_file = raw_dir / "activities" / f"{start_date}_{end_date}_from_{offset}.json"
         page, status = get_saved_or_fetch(
-            pacer, problems, label, raw_file, is_recent(end_date), refresh,
+            pacer, problems, label, raw_file, end_date, refresh,
             client.search_activities,
             start=offset, limit=ACTIVITIES_PER_PAGE, start_date=start_date, end_date=end_date,
         )
@@ -370,7 +380,7 @@ def download_ranges(client, pacer, problems, tables, raw_dir, refresh, start_dat
             label = f"{kind} {chunk_start} to {chunk_end}"
             raw_file = raw_dir / kind / f"{chunk_start}_{chunk_end}.json"
             data, status = get_saved_or_fetch(
-                pacer, problems, label, raw_file, is_recent(chunk_end), refresh,
+                pacer, problems, label, raw_file, chunk_end, refresh,
                 method, chunk_start, chunk_end,
             )
             log(f"{label}  {status}")
@@ -394,7 +404,7 @@ def download_days(client, pacer, problems, tables, daily_rows, raw_dir, refresh,
         for kind, method_name in DAILY_KINDS.items():
             raw_file = raw_dir / kind / f"{iso}.json"
             data, status = get_saved_or_fetch(
-                pacer, problems, f"{iso} {kind}", raw_file, is_recent(day), refresh,
+                pacer, problems, f"{iso} {kind}", raw_file, day, refresh,
                 getattr(client, method_name), day,
             )
             statuses.append(f"{kind}={status}")
