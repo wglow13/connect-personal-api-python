@@ -15,6 +15,7 @@ SCRIPTS=(
     convert_fit_files.py
     combine_fit_csv.py
     update_activity_csvs.py
+    run_walk_summary.py
     wissahickon_trail_progress.py
 )
 
