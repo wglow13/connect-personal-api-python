@@ -13,8 +13,11 @@ named after that data type:
         time_in_zone/25314888618.csv
         ...
 
-Every CSV starts with an activity_id column, so files from the same folder can be
-stacked into one table later.
+Every CSV starts with an activity_id column. combine_fit_csv.py uses it to stack the files
+from each folder into one table.
+
+Columns called field_<number> are values Garmin doesn't document and nobody has identified.
+They are always at the end of the file.
 
 Examples
 --------
@@ -30,14 +33,15 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import re
 import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from garmin_fit_sdk import Decoder, Stream
+from garmin_fit_sdk import Decoder, Profile, Stream
 
 # FIT timestamps in undocumented messages count seconds from 31 Dec 1989 (UTC).
 FIT_EPOCH = datetime(1989, 12, 31, tzinfo=timezone.utc)
@@ -46,7 +50,7 @@ FIT_EPOCH = datetime(1989, 12, 31, tzinfo=timezone.utc)
 SEMICIRCLES_TO_DEGREES = 180 / 2**31
 
 # Messages Garmin's official reader returns only as numbers. These names are the ones
-# FIT File Viewer shows for them; they are not official, and their columns stay numbered.
+# FIT File Viewer shows for them; they are not official.
 UNDOCUMENTED_MESSAGE_NAMES = {
     "22": "device_used",
     "79": "user_metrics",
@@ -56,14 +60,175 @@ UNDOCUMENTED_MESSAGE_NAMES = {
     "394": "cpe_status",
 }
 
-# Undocumented fields inside documented messages that FIT File Viewer names.
-# Also unofficial; spot-check them against the viewer before relying on them.
-UNDOCUMENTED_FIELD_NAMES = {
-    "record": {136: "wrist_heart_rate", 143: "body_battery"},
+
+# ---------------------------------------------------------------------------
+# Naming and decoding undocumented fields
+# ---------------------------------------------------------------------------
+
+
+def scaled(factor: float, digits: int) -> Callable[[int], float]:
+    """Turn a stored whole number into its real value, e.g. 36 -> 3.6."""
+    return lambda value: round(value * factor, digits)
+
+
+def coded(names: dict[int, str]) -> Callable[[int], Any]:
+    """Turn a code number into its name. Codes that aren't in the list stay numbers."""
+    return lambda value: names.get(value, value)
+
+
+def fit_time(value: int) -> datetime:
+    return FIT_EPOCH + timedelta(seconds=value)
+
+
+def local_time(value: int) -> datetime:
+    """Local clock time. It has no UTC offset, so none is written."""
+    return fit_time(value).replace(tzinfo=None)
+
+
+def split_ant_id(value: int) -> str:
+    """Split an ANT sensor ID into its parts, in the format FIT File Viewer uses."""
+    parts = {
+        "ant_extended_device_number_upper_nibble": f"{value >> 28 & 0xF:X}",
+        "ant_transmission_type_lower_nibble": f"{value >> 24 & 0xF:X}",
+        "ant_device_type": f"{value >> 16 & 0xFF:02X}",
+        "ant_device_number": f"{value & 0xFFFF:04X}",
+    }
+    return json.dumps(parts, separators=(",", ":"))
+
+
+FIT_TYPES = Profile["types"]
+on_off = coded({0: "off", 1: "on"})
+gender = coded(FIT_TYPES["gender"])
+primary_benefit = coded(
+    {
+        0: "unknown",
+        1: "recovery",
+        2: "base",
+        3: "tempo",
+        4: "threshold",
+        5: "vo2_max",
+        6: "anaerobic_capacity",
+    }
+)
+# VO2 max is stored as METs (1 MET = 3.5 ml/kg/min), multiplied by 65536 or 1024.
+vo2_max_65536 = scaled(3.5 / 65536, 4)
+vo2_max_1024 = scaled(3.5 / 1024, 2)
+
+# {data type: {field number: (column name, how to decode it)}}
+#
+# None of these are official. The names come from FIT File Viewer. Each field number was
+# found by comparing the viewer's CSV files with the raw FIT values, then checked against
+# all downloaded activities and Garmin Connect's activity list where it has the same value.
+#
+# The viewer also shows these, but the evidence fits more than one field number, so they are
+# left out rather than guessed:
+#   sensor_settings: use_for_speed, use_for_distance (two of 45, 46, 51 and 53)
+#   training_settings: power_averaging, auto_scroll, broadcast_heart_rate, touch
+#   user_profile: gender_x (62 or 70)
+UNDOCUMENTED_FIELDS: dict[str, dict[int, tuple[str, Callable[[int], Any] | None]]] = {
+    "activity_metrics": {
+        1: ("new_hr_max", None),
+        4: ("aerobic_training_effect", scaled(0.1, 1)),
+        7: ("vo2_max", vo2_max_65536),
+        9: ("recovery_time", None),
+        11: ("sport", coded(FIT_TYPES["sport"])),
+        17: ("ending_performance_condition", None),
+        20: ("anaerobic_training_effect", scaled(0.1, 1)),
+        25: ("ending_body_battery", None),
+        29: ("first_vo2_max", vo2_max_65536),
+        41: ("primary_benefit", primary_benefit),
+        48: ("local_timestamp", local_time),
+        50: ("ending_potential", None),
+        60: ("total_ascent", None),
+        61: ("total_descent", None),
+        63: ("average_heartrate", None),
+    },
+    "battery": {
+        0: ("battery_voltage", scaled(0.001, 3)),
+        3: ("temperature", None),
+    },
+    "cpe_status": {
+        0: ("status", coded({1: "current"})),
+        1: ("start_time", fit_time),
+        2: ("end_time", fit_time),
+    },
+    "device_used": {
+        0: ("speed", None),
+        1: ("distance", None),
+        2: ("cadence", None),
+        3: ("elevation", None),
+        4: ("heart_rate", None),
+    },
+    "epo_status": {0: ("status", coded({0: "expired"}))},
+    "lap": {
+        145: ("est_sweat_loss", None),
+        152: ("execution_score", None),
+    },
+    "record": {
+        136: ("wrist_heart_rate", None),
+        143: ("body_battery", None),
+    },
+    "sensor_settings": {
+        0: ("ant_id", split_ant_id),
+        2: ("name", None),
+        32: ("product", coded({**FIT_TYPES["garmin_product"], 4607: "hrm_600"})),
+        33: ("manufacturer", coded(FIT_TYPES["manufacturer"])),
+        73: ("connection_type", coded(FIT_TYPES["source_type"])),
+        94: ("device_type", coded({1: "external_heart_rate"})),
+    },
+    "session": {
+        151: ("total_sets", None),
+        152: ("volume", scaled(0.01, 2)),
+        178: ("est_sweat_loss", None),
+        188: ("primary_benefit", primary_benefit),
+        220: ("pack_weight", scaled(0.1, 1)),
+    },
+    "sport": {15: ("popularity_routing", on_off)},
+    "training_settings": {
+        2: ("virtual_partner_pace", scaled(0.001, 3)),
+        3: ("auto_lap_mode", coded({6: "manual_only"})),
+        4: ("auto_lap_distance", scaled(0.01, 2)),
+        7: ("auto_pause", on_off),
+        8: ("auto_pause_threshold", scaled(0.001, 3)),
+        27: ("satellites", coded({8: "all_multi_band"})),
+        35: ("speed_3d", on_off),
+        36: ("distance_3d", on_off),
+        37: ("auto_climb", on_off),
+        41: ("auto_climb_vertical_speed", scaled(0.036, 1)),
+        42: ("auto_climb_mode_switch", None),
+        46: ("lap_key", on_off),
+        63: ("climb_pro", on_off),
+        106: ("record_temperature", on_off),
+    },
+    "user_metrics": {
+        0: ("vo2_max", vo2_max_1024),
+        1: ("age", None),
+        2: ("height", scaled(0.01, 2)),
+        3: ("weight", scaled(0.1, 1)),
+        4: ("gender", gender),
+        6: ("max_hr", None),
+        8: ("remaining_recovery_time", None),
+        11: ("lthr", None),
+        12: ("ltpower", None),
+        13: ("ltspeed", scaled(0.1, 1)),
+        15: ("beginning_body_battery", None),
+        16: ("start_of_activity", fit_time),
+        19: ("first_vo2_max", vo2_max_65536),
+        32: ("beginning_potential", None),
+        35: ("end_of_previous_activity", fit_time),
+        39: ("wake_up_time", fit_time),
+    },
+    "user_profile": {
+        24: ("year_of_birth", lambda value: 1900 + value),
+        37: ("ltspeed", scaled(0.1, 1)),
+        41: ("time_last-lthr_update", fit_time),
+    },
 }
 
 # Field numbers that mean the same thing in every FIT message.
-STANDARD_FIELD_NAMES = {253: "timestamp", 254: "message_index"}
+STANDARD_FIELDS = {253: ("timestamp", fit_time), 254: ("message_index", None)}
+
+UNNAMED_COLUMN = re.compile(r"field_\d+")
 
 
 def log(message: str) -> None:
@@ -133,28 +298,27 @@ def to_cell(name: str, value: Any) -> Any:
 
 
 def message_to_row(folder: str, message: dict, documented: bool, include_unknown: bool) -> dict:
-    row: dict[str, Any] = {}
-    extra_names = UNDOCUMENTED_FIELD_NAMES.get(folder, {})
+    named: dict[str, Any] = {}
+    unnamed: dict[str, Any] = {}
+    known_fields = {**STANDARD_FIELDS, **UNDOCUMENTED_FIELDS.get(folder, {})}
     for key, value in message.items():
         if isinstance(key, int):
-            if key in extra_names:
-                name = extra_names[key]
-            elif not documented and key in STANDARD_FIELD_NAMES:
-                name = STANDARD_FIELD_NAMES[key]
-                if name == "timestamp" and isinstance(value, int):
-                    value = FIT_EPOCH + timedelta(seconds=value)
-            elif documented and not include_unknown:
-                continue  # hide unnamed fields, like the viewer's User Mode
-            else:
-                name = f"field_{key}"
+            if key in known_fields:
+                name, decode = known_fields[key]
+                if decode and isinstance(value, int):
+                    value = decode(value)
+                named[name] = to_cell(name, value)
+            elif not documented or include_unknown:
+                unnamed[f"field_{key}"] = to_cell("", value)
+            # Otherwise hide the unnamed field, like the viewer's User Mode.
         elif key == "developer_fields" and isinstance(value, dict):
             for dev_key, dev_value in value.items():
-                row[f"developer_{dev_key}"] = to_cell(str(dev_key), dev_value)
-            continue
+                named[f"developer_{dev_key}"] = to_cell(str(dev_key), dev_value)
         else:
-            name = str(key)
-        row[name] = to_cell(name, value)
-    return row
+            if key == "local_timestamp" and isinstance(value, int):
+                value = local_time(value)
+            named[str(key)] = to_cell(str(key), value)
+    return {**named, **unnamed}
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -163,6 +327,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
         for key in row:
             if key not in columns:
                 columns.append(key)
+    columns.sort(key=lambda c: bool(UNNAMED_COLUMN.fullmatch(c)))  # unnamed columns last
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, restval="")
@@ -186,7 +351,9 @@ def convert_activity(activity_id: str, path: Path, out_dir: Path, include_unknow
         messages, errors = decoder.read()
         if errors:
             log(f"{file_id}: the file has problems; saving what could be read ({errors[0]})")
-        for key, items in messages.items():
+        # --skip-existing looks for the file_id CSV, so write it last: an activity that was
+        # interrupted halfway is then converted again next time.
+        for key, items in sorted(messages.items(), key=lambda pair: pair[0] == "file_id_mesgs"):
             folder = folder_name(key)
             if folder is None:
                 if not include_unknown:
