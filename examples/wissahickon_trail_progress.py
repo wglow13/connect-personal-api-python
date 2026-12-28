@@ -288,21 +288,40 @@ def is_named(way: dict, routes: dict[int, list[str]]) -> bool:
     return bool(routes.get(way["id"]) or way["name"])
 
 
-def named_trail_points(ways: list[dict], routes: dict[int, list[str]]) -> set[tuple[float, float]]:
-    """Every point on a named trail. Paths that join in OpenStreetMap share an exact point."""
-    return {p for w in ways if is_named(w, routes) for p in w["coords"]}
+def connected_unnamed_ids(ways: list[dict], routes: dict[int, list[str]]) -> set[int]:
+    """IDs of unnamed paths that lead to a named trail, directly or through other unnamed paths.
+
+    Paths that join in OpenStreetMap share an exact point, so connections are found by
+    spreading outward from the named trails through shared points.
+    """
+    reached_points = {p for w in ways if is_named(w, routes) for p in w["coords"]}
+    unnamed_by_point: dict[tuple[float, float], list[dict]] = defaultdict(list)
+    for w in ways:
+        if not is_named(w, routes):
+            for p in w["coords"]:
+                unnamed_by_point[p].append(w)
+    connected: set[int] = set()
+    to_visit = [w for p in reached_points for w in unnamed_by_point.get(p, ())]
+    while to_visit:
+        way = to_visit.pop()
+        if way["id"] in connected:
+            continue
+        connected.add(way["id"])
+        for p in way["coords"]:
+            to_visit.extend(w for w in unnamed_by_point[p] if w["id"] not in connected)
+    return connected
 
 
-def trail_groups(way: dict, routes: dict[int, list[str]], named_points: set) -> list[str]:
+def trail_groups(way: dict, routes: dict[int, list[str]], connected_ids: set[int]) -> list[str]:
     """The names a way counts toward in the table: its trail routes, else its own name.
 
-    Unnamed paths are split by whether they touch a named trail anywhere along their length.
+    Unnamed paths are split by whether they lead to a named trail (see connected_unnamed_ids).
     """
     if routes.get(way["id"]):
         return sorted(set(routes[way["id"]]))
     if way["name"]:
         return [way["name"]]
-    if any(p in named_points for p in way["coords"]):
+    if way["id"] in connected_ids:
         return [UNNAMED_CONNECTING]
     return [UNNAMED_NOT_CONNECTING]
 
@@ -546,7 +565,7 @@ def main() -> int:
         if current:
             chunks.append((way, current))
 
-    named_points = named_trail_points(ways, routes)
+    connected_ids = connected_unnamed_ids(ways, routes)
     for way, pieces in chunks:
         if not pieces:
             continue
@@ -555,7 +574,7 @@ def main() -> int:
         way_length, way_done = sum(lengths), sum(l for l, d in zip(lengths, done) if d)
         total += way_length
         done_total += way_done
-        names = trail_groups(way, routes, named_points)
+        names = trail_groups(way, routes, connected_ids)
         for name in names:
             g = group_totals.setdefault(name, {"name": name, "total": 0.0, "done": 0.0})
             g["total"] += way_length
